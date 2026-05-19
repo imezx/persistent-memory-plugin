@@ -3,5 +3,5 @@
 	"runner": "node",
 	"owner": "khtsly",
 	"name": "persistent-memory",
-	"revision": 1
+	"revision": 2
 }

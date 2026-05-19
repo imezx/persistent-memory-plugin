@@ -1,22 +1,13 @@
 /**
  * @file storage/db.ts
- * SQLite storage layer using sql.js (pure WASM — no native bindings).
- *
- * sql.js runs SQLite compiled to WebAssembly via Emscripten.
- * - Zero native compilation needed (works with Bun, Node, any runtime)
- * - Async initialization (must call init() before use)
- * - Synchronous queries after init
- * - Manual persistence: db lives in memory, we flush to disk on writes
- *
- * Auto-persist strategy: after every write operation, we export the
- * database to a Buffer and write it to disk. This is fast for our
- * use case (small DB, infrequent writes) and guarantees durability.
+ * SQLite storage layer using better-sqlite3 (native Node.js bindings).
  */
 
 import * as path from "path";
 import * as os from "os";
 import * as fs from "fs";
 import * as crypto from "crypto";
+import Database from "better-sqlite3";
 import {
   DB_FILENAME,
   MAX_MEMORIES_TOTAL,
@@ -76,12 +67,8 @@ function escapeLike(input: string): string {
   return input.replace(/[%_\\]/g, (c) => `\\${c}`);
 }
 
-/** sql.js Database type (loaded dynamically). */
-type SqlJsDatabase = any;
-type SqlJs = any;
-
 export class MemoryDatabase {
-  private db!: SqlJsDatabase;
+  private db!: Database.Database;
   private readonly dbPath: string;
   private readonly dbDir: string;
   private initialized = false;
@@ -92,43 +79,35 @@ export class MemoryDatabase {
     this.dbPath = path.join(this.dbDir, DB_FILENAME);
   }
 
-  /** Must be called before any other method. Loads WASM + opens/creates DB. */
-  async init(): Promise<void> {
+  /**
+   * Opens (or creates) the database file and sets up the schema.
+   */
+  init(): void {
     if (this.initialized) return;
+    this.db = new Database(this.dbPath);
 
-    const initSqlJs = require("sql.js") as (config?: any) => Promise<SqlJs>;
-
-    const wasmPath = path.join(
-      path.dirname(require.resolve("sql.js")),
-      "sql-wasm.wasm",
-    );
-
-    const SQL = await initSqlJs({
-      locateFile: () => wasmPath,
-    });
-
-    if (fs.existsSync(this.dbPath)) {
-      const fileBuffer = fs.readFileSync(this.dbPath);
-      this.db = new SQL.Database(fileBuffer);
-    } else {
-      this.db = new SQL.Database();
-    }
+    this.db.pragma("journal_mode = WAL");
 
     this.setupSchema();
     this.initialized = true;
   }
 
   private setupSchema(): void {
-    const verResult = this.db.exec("PRAGMA user_version");
-    const currentVersion =
-      verResult.length > 0 ? Number(verResult[0].values[0][0]) : 0;
+    // db.pragma() with { simple: true } returns the scalar value directly,
+    // replacing the previous exec() + values[0][0] index chain.
+    const currentVersion = this.db.pragma("user_version", {
+      simple: true,
+    }) as number;
 
     if (currentVersion < SCHEMA_VERSION) {
       this.migrate(currentVersion);
-      this.db.run(`PRAGMA user_version = ${SCHEMA_VERSION}`);
+      // Setting a PRAGMA uses the assignment form (no { simple } option).
+      this.db.pragma(`user_version = ${SCHEMA_VERSION}`);
     }
 
-    this.db.run(`
+    // db.exec() accepts multi-statement DDL strings — appropriate for schema
+    // setup where we don't need parameterization or result inspection.
+    this.db.exec(`
       CREATE TABLE IF NOT EXISTS memories (
         id               TEXT PRIMARY KEY,
         content          TEXT NOT NULL,
@@ -146,68 +125,59 @@ export class MemoryDatabase {
       )
     `);
 
-    this.db.run("CREATE INDEX IF NOT EXISTS idx_cat ON memories(category)");
-    this.db.run(
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_cat ON memories(category)");
+    this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_created ON memories(created_at)",
     );
-    this.db.run(
+    this.db.exec(
       "CREATE INDEX IF NOT EXISTS idx_accessed ON memories(last_accessed_at)",
     );
-    this.db.run("CREATE INDEX IF NOT EXISTS idx_scope ON memories(scope)");
-    this.db.run("CREATE INDEX IF NOT EXISTS idx_project ON memories(project)");
-
-    this.persist();
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_scope ON memories(scope)");
+    this.db.exec("CREATE INDEX IF NOT EXISTS idx_project ON memories(project)");
   }
 
   private migrate(oldVersion: number): void {
     if (oldVersion >= 1 && oldVersion < 2) {
+      // ALTER TABLE fails if the column already exists (e.g. a partial prior
+      // migration). Catch silently, same behaviour as the previous version.
       try {
-        this.db.run(
-          "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'",
-        );
-        this.db.run("ALTER TABLE memories ADD COLUMN project TEXT");
+        this.db
+          .prepare(
+            "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'",
+          )
+          .run();
+        this.db
+          .prepare("ALTER TABLE memories ADD COLUMN project TEXT")
+          .run();
       } catch {
+        // Column already present — nothing to do.
       }
     }
   }
 
-  /** Write in-memory DB to disk. Called after every write operation. */
-  private persist(): void {
-    try {
-      const data = this.db.export();
-      const buffer = Buffer.from(data);
-      fs.writeFileSync(this.dbPath, buffer);
-    } catch {
-    }
-  }
-
-  /** Execute a SELECT and return rows as plain objects. */
+  /** Execute a SELECT and return all matching rows as plain objects. */
   private query(
     sql: string,
     params: unknown[] = [],
   ): Record<string, unknown>[] {
-    const stmt = this.db.prepare(sql);
-    if (params.length > 0) stmt.bind(params);
-    const rows: Record<string, unknown>[] = [];
-    while (stmt.step()) {
-      rows.push(stmt.getAsObject());
-    }
-    stmt.free();
-    return rows;
+    return this.db.prepare(sql).all(params) as Record<string, unknown>[];
   }
 
-  /** Execute a single-row SELECT. */
+  /** Execute a single-row SELECT. Returns null when no row matches. */
   private queryOne(
     sql: string,
     params: unknown[] = [],
   ): Record<string, unknown> | null {
-    const rows = this.query(sql, params);
-    return rows.length > 0 ? rows[0] : null;
+    // better-sqlite3's get() returns undefined (not null) on no match.
+    const result = this.db.prepare(sql).get(params) as
+      | Record<string, unknown>
+      | undefined;
+    return result ?? null;
   }
 
-  /** Execute a write statement. */
+  /** Execute a write statement (INSERT / UPDATE / DELETE). */
   private exec(sql: string, params: unknown[] = []): void {
-    this.db.run(sql, params);
+    this.db.prepare(sql).run(params);
   }
 
   store(
@@ -258,7 +228,6 @@ export class MemoryDatabase {
         supersedes ?? null,
       ],
     );
-    this.persist();
     return id;
   }
 
@@ -311,7 +280,12 @@ export class MemoryDatabase {
     ).map(rowToRecord);
   }
 
-  /** Text search using LIKE (sql.js doesn't support FTS5). TF-IDF handles semantic search. */
+  /**
+   * Text search using LIKE as a fallback for the TF-IDF engine.
+   * Note: better-sqlite3 fully supports FTS5 virtual tables, which would
+   * give proper full-text search. That requires adding an FTS table and a
+   * schema migration — left as a future improvement.
+   */
   ftsSearch(query: string, limit: number = 20): MemoryRecord[] {
     const escaped = escapeLike(query);
     return this.query(
@@ -332,19 +306,25 @@ export class MemoryDatabase {
       "UPDATE memories SET last_accessed_at = ?, access_count = access_count + 1 WHERE id = ?",
       [Date.now(), id],
     );
-    this.persist();
   }
 
   touchAccessBatch(ids: string[]): void {
     if (ids.length === 0) return;
     const now = Date.now();
-    for (const id of ids) {
-      this.exec(
-        "UPDATE memories SET last_accessed_at = ?, access_count = access_count + 1 WHERE id = ?",
-        [now, id],
-      );
-    }
-    this.persist();
+    // prepare the statement once and reuse it inside the transaction.
+    const updateStmt = this.db.prepare(
+      "UPDATE memories SET last_accessed_at = ?, access_count = access_count + 1 WHERE id = ?",
+    );
+    // db.transaction() wraps the loop in a single SQLite transaction.
+    // this fixes the missing-transaction bug from the review, previously a
+    // crash mid-loop would partially flush access_counts to disk. its also
+    // significantly faster: one fsync for N rows instead of N fsyncs.
+    const runBatch = this.db.transaction((idList: string[]) => {
+      for (const id of idList) {
+        updateStmt.run(now, id);
+      }
+    });
+    runBatch(ids);
   }
 
   update(
@@ -367,7 +347,6 @@ export class MemoryDatabase {
         id,
       ],
     );
-    this.persist();
     return this.getById(id) !== null;
   }
 
@@ -375,31 +354,24 @@ export class MemoryDatabase {
     const existed = this.getById(id) !== null;
     if (existed) {
       this.exec("DELETE FROM memories WHERE id = ?", [id]);
-      this.persist();
     }
     return existed;
   }
 
   deleteByPattern(pattern: string): number {
     const escaped = escapeLike(pattern);
-    const before = this.queryOne("SELECT COUNT(*) as c FROM memories") as {
-      c: number;
-    } | null;
-    this.exec(`DELETE FROM memories WHERE content LIKE ? ESCAPE '\\'`, [
-      `%${escaped}%`,
-    ]);
-    const after = this.queryOne("SELECT COUNT(*) as c FROM memories") as {
-      c: number;
-    } | null;
-    this.persist();
-    return Number(before?.c ?? 0) - Number(after?.c ?? 0);
+    // better-sqlite3's run() returns { changes, lastInsertRowid } directly,
+    // so we no longer need two separate COUNT(*) queries around the DELETE.
+    const info = this.db
+      .prepare(`DELETE FROM memories WHERE content LIKE ? ESCAPE '\\'`)
+      .run(`%${escaped}%`);
+    return info.changes;
   }
 
   deleteAll(): number {
     const countRow = this.queryOne("SELECT COUNT(*) as count FROM memories");
     const count = Number(countRow?.count ?? 0);
     this.exec("DELETE FROM memories");
-    this.persist();
     return count;
   }
 
@@ -430,12 +402,14 @@ export class MemoryDatabase {
       );
       totalTags = Number(tagRow?.count ?? 0);
     } catch {
+      // json_each may not be available on all SQLite builds.
     }
 
     let dbSizeBytes = 0;
     try {
       dbSizeBytes = fs.statSync(this.dbPath).size;
     } catch {
+      // File may not exist yet if the DB was never written to.
     }
 
     return {
@@ -450,9 +424,9 @@ export class MemoryDatabase {
       mostAccessed:
         top && Number(top.access_count) > 0
           ? {
-              content: String(top.content),
-              accessCount: Number(top.access_count),
-            }
+            content: String(top.content),
+            accessCount: Number(top.access_count),
+          }
           : null,
       totalTags,
       dbSizeBytes,
@@ -460,16 +434,25 @@ export class MemoryDatabase {
   }
 
   private evictLeastValuable(): void {
+    const now = Date.now();
+    const msInDay = 86400000.0;
     const victim = this.queryOne(
-      "SELECT id FROM memories ORDER BY (access_count*0.3+confidence*0.3+(last_accessed_at/86400000.0)*0.4) ASC LIMIT 1",
+      `SELECT id FROM memories ORDER BY (
+        (access_count * 1.0 / (access_count + 10)) * 0.3 +
+        confidence * 0.3 +
+        (1.0 / (1.0 + (? - last_accessed_at) / ?)) * 0.4
+      ) ASC LIMIT 1`,
+      [now, msInDay],
     );
-    if (victim)
+    if (victim) {
       this.exec("DELETE FROM memories WHERE id = ?", [String(victim.id)]);
+    }
   }
 
   close(): void {
     if (this.db) {
-      this.persist();
+      // better-sqlite3 flushes outstanding WAL pages automatically on close.
+      // so no manual persist() call needed.
       this.db.close();
     }
   }

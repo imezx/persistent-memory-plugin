@@ -4,3 +4,4 @@ dist
 .lmstudio
 *.lock
 *-lock.json
+*.pdf

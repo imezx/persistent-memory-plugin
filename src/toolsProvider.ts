@@ -385,7 +385,6 @@ export async function toolsProvider(ctl: PluginController) {
       return {
         found: memories.length,
         totalMatched: result.totalMatched + sessionHits.length,
-        searchTimeMs: Math.round(result.timeTakenMs),
         memories: memories.map((m) => ({
           id: m.id,
           content: m.content,
@@ -502,7 +501,6 @@ export async function toolsProvider(ctl: PluginController) {
         return {
           mode: "semantic",
           found: memories.length,
-          searchTimeMs: Math.round(result.timeTakenMs),
           memories: memories.map((m) => ({
             id: m.id,
             content: m.content,
@@ -620,6 +618,12 @@ export async function toolsProvider(ctl: PluginController) {
         dbSizeKB: Math.round(stats.dbSizeBytes / 1024),
         indexVocabularySize: idxStats.vocabSize,
         indexedDocuments: idxStats.docCount,
+        runtime: {
+          nodeVersion: process.version,
+          platform: process.platform,
+          arch: process.arch,
+          moduleVersion: process.versions.modules,
+        },
         scopes: {
           global: "Persistent across all conversations",
           project: "Persistent, filtered by project name",

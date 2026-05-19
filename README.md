@@ -4,16 +4,25 @@ Give your local LLM a **long-term brain**. This plugin stores facts, preferences
 
 ## Retrieval Scoring (Inspired by SRLM)
 
-Memories are ranked by a composite score blending four signals (inspired by the [SRLM paper](https://arxiv.org/abs/2603.15653) which showed that combining multiple uncertainty signals outperforms any single one):
+Memories are ranked by a sophisticated composite score blending traditional retrieval with AI-powered uncertainty signals, faithfully adapted from the [SRLM paper](https://arxiv.org/abs/2603.15653) ("Recursive Language Models Meet Uncertainty").
+
+### Phase 1: Composite Scoring (TF-IDF + Heuristics)
+Initial candidates are selected based on a weighted blend:
 
 | Signal | Weight | What it measures |
 |--------|--------|-----------------|
 | TF-IDF Similarity | 55% | Semantic relevance to the current query |
-| Recency Decay | 20% | Exponential decay based on last access time |
-| Confidence | 15% | How certain we are about this fact (0–1) |
-| Access Frequency | 10% | How often this memory has been surfaced |
+| Recency Decay | 20% | Exponential decay ($2^{-t/\lambda}$) based on last access |
+| Confidence | 15% | Stored certainty score (0–1) |
+| Access Frequency | 10% | Saturated frequency ($\frac{f}{f+10}$) to prevent staleness |
 
-Decay follows `score = 2^(-days/halfLife)` — memories that stop being accessed gradually fade, just like human memory.
+### Phase 2: AI Re-ranking (SRLM)
+Top candidates undergo a three-stage self-reflective assessment:
+1. **Self-Consistency**: Run $K$ parallel assessments; only keep memories selected by a majority.
+2. **Verbalized Confidence (VC)**: The model reports log-space confidence $\sum \log(\nu/100) \le 0$.
+3. **Trace Length (Len)**: Measures decisiveness (shorter traces = higher priority).
+
+The final joint score $s = VC \times Len$ ensures the most certain and concise memories are surfaced first.
 
 ## Memory Scopes
 
@@ -44,6 +53,17 @@ All data stays on your machine. The memory database is a single file at `~/.lmst
 - **Move it**: Change the storage path in settings
 - **Delete it**: Remove the file to start fresh
 - **Inspect it**: Open with any SQLite browser
+
+## Local Development
+
+Requirements: Node.js v24-25+
+
+```
+cd persistent-memory-plugin
+npm install
+npm rebuild better-sqlite3 --target=25.5.0 --dist-url=https://nodejs.org/dist # lms-studio has different node-js version
+npm run dev # or lms dev
+```
 
 ## License
 

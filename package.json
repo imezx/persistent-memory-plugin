@@ -1,6 +1,6 @@
 {
   "name": "lms-plugin-persistent-memory",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Persistent cross-conversation memory system for LM Studio. Gives your local LLM a long-term brain — stores facts, preferences, projects, and notes in a local SQLite database with TF-IDF semantic search, memory decay, conflict detection, and automatic context injection.",
   "main": "dist/index.js",
   "scripts": {
@@ -12,10 +12,12 @@
   "license": "MIT",
   "dependencies": {
     "@lmstudio/sdk": "^1.5.0",
+    "better-sqlite3": "^12.10.0",
     "sql.js": "^1.14.1",
     "zod": "^3.25.76"
   },
   "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
     "@types/node": "^20.14.8",
     "typescript": "^5.4.5"
   }
