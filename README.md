@@ -56,14 +56,15 @@ All data stays on your machine. The memory database is a single file at `~/.lmst
 
 ## Local Development
 
-Requirements: Node.js v24-25+
+Requirements: Node.js v20+
 
-```
+```bash
 cd persistent-memory-plugin
 npm install
-npm rebuild better-sqlite3 --target=25.5.0 --dist-url=https://nodejs.org/dist # lms-studio has different node-js version
 npm run dev # or lms dev
 ```
+
+This plugin uses `sql.js` (SQLite via WebAssembly) for maximum portability across different Node.js and Electron environments. No native compilation is required.
 
 ## License
 
